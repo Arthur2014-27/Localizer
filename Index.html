@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Localização em tempo real (sem servidor próprio)</title>
+<style>
+  :root {
+    --bg:#0f1115; --card:#1a1d24; --text:#f2f2f2; --muted:#9aa0ab;
+    --accent:#4f8cff; --you:#38d39f; --danger:#ff6b6b; --border:#2a2e37;
+    color-scheme: dark light;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg:#f5f6f8; --card:#fff; --text:#1a1d24; --muted:#5c6370; --border:#e3e5ea;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; }
+  body {
+    background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    padding: calc(16px + env(safe-area-inset-top,0px)) 16px calc(16px + env(safe-area-inset-bottom,0px));
+    display:flex; flex-direction:column; gap:12px; max-width:480px; margin:0 auto;
+  }
+  h1 { font-size:1.05rem; margin:4px 0 0; }
+  p.sub { color:var(--muted); margin:0 0 4px; font-size:0.82rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; }
+  .status { display:flex; align-items:center; gap:8px; font-size:0.88rem; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex-shrink:0; }
+  .dot.on { background:var(--you); }
+  .dot.off { background:var(--danger); }
+  input, button {
+    font-size:0.95rem; border-radius:10px; border:1px solid var(--border);
+    padding:10px 12px; background:var(--bg); color:var(--text); width:100%;
+  }
+  button {
+    background:var(--accent); color:#fff; border:none; font-weight:600; cursor:pointer; margin-top:8px;
+  }
+  .myid { font-family: monospace; font-size:1.1rem; font-weight:700; color:var(--accent); word-break:break-all; }
+  .row { display:flex; gap:8px; }
+  .row input { flex:1; }
+  .row button { width:auto; white-space:nowrap; margin-top:0; }
+  .peer { display:flex; justify-content:space-between; align-items:center; padding:10px 0; }
+  .peer .coords { color:var(--muted); font-size:0.78rem; }
+  .peer a { color:var(--accent); text-decoration:none; font-size:0.82rem; font-weight:600; border:1px solid var(--accent); border-radius:8px; padding:6px 10px; white-space:nowrap; }
+  .empty { color:var(--muted); font-size:0.85rem; text-align:center; }
+  .hint { font-size:0.75rem; color:var(--muted); margin-top:6px; }
+</style>
+</head>
+<body>
+  <h1>📍 Localização em tempo real (sem servidor próprio)</h1>
+  <p class="sub">Conecta direto entre os dois navegadores (WebRTC). Só usa um serviço público gratuito (PeerJS) pra apresentar um dispositivo ao outro — ele não vê nem guarda sua localização.</p>
+
+  <div class="card">
+    <div class="status"><span id="dot" class="dot"></span><span id="statusText">Iniciando…</span></div>
+    <div style="margin-top:10px;">Seu código: <div class="myid" id="myId">—</div></div>
+    <div class="hint">Manda esse código pra outra pessoa (WhatsApp, SMS, etc).</div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="peerIdInput" placeholder="Cola o código da outra pessoa aqui" />
+      <button id="connectBtn">Conectar</button>
+    </div>
+  </div>
+
+  <div class="card" id="peersCard">
+    <div class="empty" id="peersEmpty">Ninguém conectado ainda.</div>
+  </div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.2/peerjs.min.js"></script>
+<script>
+(function () {
+  var statusText = document.getElementById('statusText');
+  var dot = document.getElementById('dot');
+  var myIdEl = document.getElementById('myId');
+  var peerIdInput = document.getElementById('peerIdInput');
+  var connectBtn = document.getElementById('connectBtn');
+  var peersCard = document.getElementById('peersCard');
+  var peersEmpty = document.getElementById('peersEmpty');
+
+  var myPos = null;
+  var connections = {}; // id -> {conn, pos}
+  var peer = null;
+
+  function setStatus(text, cls) {
+    statusText.textContent = text;
+    dot.className = 'dot' + (cls ? ' ' + cls : '');
+  }
+
+  function haversineKm(a, b) {
+    var R = 6371, toRad = function (d) { return d * Math.PI / 180; };
+    var dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
+    var s = Math.sin(dLat/2)*Math.sin(dLat/2) +
+            Math.cos(toRad(a.lat))*Math.cos(toRad(b.lat))*Math.sin(dLng/2)*Math.sin(dLng/2);
+    return R * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1-s));
+  }
+
+  function renderPeers() {
+    var ids = Object.keys(connections);
+    peersCard.innerHTML = '';
+    if (ids.length === 0) {
+      peersCard.appendChild(peersEmpty);
+      return;
+    }
+    ids.forEach(function (id) {
+      var p = connections[id].pos;
+      var row = document.createElement('div');
+      row.className = 'peer';
+      var label = document.createElement('div');
+      var strong = document.createElement('div');
+      strong.style.fontWeight = '600';
+      strong.textContent = id.slice(0, 6);
+      var coords = document.createElement('div');
+      coords.className = 'coords';
+      var distTxt = (myPos && p && p.lat != null) ? haversineKm(myPos, p).toFixed(2) + ' km de você' : '';
+      coords.textContent = (p && p.lat != null ? p.lat.toFixed(5) + ', ' + p.lng.toFixed(5) : 'aguardando sinal') +
+        (distTxt ? ' · ' + distTxt : '');
+      label.appendChild(strong);
+      label.appendChild(coords);
+      row.appendChild(label);
+      if (p && p.lat != null) {
+        var link = document.createElement('a');
+        link.href = 'https://www.google.com/maps?q=' + p.lat + ',' + p.lng;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'Abrir no Maps';
+        row.appendChild(link);
+      }
+      peersCard.appendChild(row);
+    });
+  }
+
+  function wireConnection(conn) {
+    connections[conn.peer] = { conn: conn, pos: null };
+    conn.on('data', function (data) {
+      connections[conn.peer].pos = data;
+      renderPeers();
+    });
+    conn.on('open', function () {
+      if (myPos) conn.send(myPos);
+      renderPeers();
+    });
+    conn.on('close', function () {
+      delete connections[conn.peer];
+      renderPeers();
+    });
+  }
+
+  function broadcastPos() {
+    Object.keys(connections).forEach(function (id) {
+      if (connections[id].conn.open) connections[id].conn.send(myPos);
+    });
+  }
+
+  function startWatch() {
+    if (!navigator.geolocation) {
+      setStatus('Este navegador não suporta localização.', 'off');
+      return;
+    }
+    navigator.geolocation.watchPosition(function (pos) {
+      myPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      setStatus('Compartilhando sua localização ao vivo', 'on');
+      broadcastPos();
+      renderPeers();
+    }, function (err) {
+      setStatus('Permissão negada ou sem sinal de GPS (' + err.message + '). Se abriu o arquivo direto do celular, tente hospedar em um link https (GitHub Pages, Netlify) — alguns navegadores bloqueiam localização em arquivo local.', 'off');
+    }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
+  }
+
+  peer = new Peer();
+  peer.on('open', function (id) {
+    myIdEl.textContent = id;
+  });
+  peer.on('connection', function (conn) {
+    wireConnection(conn);
+  });
+  peer.on('error', function (err) {
+    setStatus('Erro de conexão: ' + err.type, 'off');
+  });
+
+  connectBtn.addEventListener('click', function () {
+    var id = peerIdInput.value.trim();
+    if (!id) return;
+    var conn = peer.connect(id);
+    wireConnection(conn);
+  });
+
+  startWatch();
+})();
+</script>
+</body>
+</html>
